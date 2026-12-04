@@ -2,6 +2,11 @@
 
 #    include "sdltiles.h" // IWYU pragma: associated
 
+#    include <cstdlib>
+#    include <fstream>
+#    include <string>
+#    include <vector>
+
 #    include "avatar.h"
 #    include "cata_tiles.h"
 #    include "cata_utility.h"
@@ -125,6 +130,8 @@ static SDL_Texture_Ptr display_buffer;
 static GeometryRenderer_Ptr geometry;
 #if defined(__ANDROID__)
 static SDL_Texture_Ptr touch_joystick;
+static SDL_Texture_Ptr hud_icons; // icon sheet for the bottom action bar (optional)
+static bool hud_icons_tried = false;
 #endif
 static int WindowWidth;        //Width of the actual window, not the curses window
 static int WindowHeight;       //Height of the actual window, not the curses window
@@ -402,6 +409,7 @@ static void WinDestroy()
 {
 #if defined(__ANDROID__)
     touch_joystick.reset();
+    hud_icons.reset();
 #endif
 
     shutdown_sound();
@@ -430,6 +438,10 @@ inline const SDL_Color &color_as_sdl( const unsigned char color )
 void draw_terminal_size_preview();
 void draw_quick_shortcuts();
 void draw_virtual_joystick();
+void draw_radial_menu();
+void draw_hud();
+bool hud_active();
+float hud_bar_height_reserved();
 
 static bool quick_shortcuts_enabled = true;
 
@@ -468,7 +480,8 @@ SDL_FRect get_android_render_rect( float DisplayBufferWidth, float DisplayBuffer
     float DisplayBufferAspect = DisplayBufferWidth / static_cast<float>( DisplayBufferHeight );
     float WindowHeightLessShortcuts = static_cast<float>( WindowHeight );
     if( !get_option<bool>( "ANDROID_SHORTCUT_OVERLAP" ) && quick_shortcuts_enabled ) {
-        WindowHeightLessShortcuts -= get_option<int>( "ANDROID_SHORTCUT_HEIGHT" );
+        WindowHeightLessShortcuts -= std::max( static_cast<float>( get_option<int>( "ANDROID_SHORTCUT_HEIGHT" ) ),
+                                               hud_bar_height_reserved() );
     }
     float WindowAspect = WindowWidth / static_cast<float>( WindowHeightLessShortcuts );
     if( WindowAspect < DisplayBufferAspect ) {
@@ -523,6 +536,8 @@ void refresh_display()
     draw_terminal_size_preview();
     draw_quick_shortcuts();
     draw_virtual_joystick();
+    draw_hud();
+    draw_radial_menu();
 #endif
     SDL_RenderPresent( renderer.get() );
     SetRenderTarget( renderer, display_buffer );
@@ -2130,6 +2145,8 @@ static Uint64 ac_back_down_time = 0;
 static bool is_two_finger_touch = false;
 // did this touch start on a quick shortcut?
 static bool is_quick_shortcut_touch = false;
+// did this touch start on the radial menu button (or while the radial menu was open)?
+static bool is_radial_touch = false;
 static bool quick_shortcuts_toggle_handled = false;
 // the current finger repeat delay - will be somewhere between the min/max values depending on user input
 Uint64 finger_repeat_delay = 500;
@@ -2194,8 +2211,8 @@ void get_quick_shortcut_dimensions( quick_shortcuts_t &qsl, float &border, float
 input_event *get_quick_shortcut_under_finger( bool down = false )
 {
 
-    if( !quick_shortcuts_enabled ) {
-        return nullptr;
+    if( !quick_shortcuts_enabled || hud_active() ) {
+        return nullptr; // the HUD action bar replaces the shortcut bar in gameplay
     }
 
     quick_shortcuts_t &qsl = quick_shortcuts_map[get_quick_shortcut_name(
@@ -2456,9 +2473,10 @@ void draw_terminal_size_preview()
 void draw_quick_shortcuts()
 {
 
-    if( !quick_shortcuts_enabled ||
+    if( !quick_shortcuts_enabled || hud_active() ||
         SDL_TextInputActive( ::window.get() ) ||
-        ( get_option<bool>( "ANDROID_HIDE_HOLDS" ) && !is_quick_shortcut_touch && finger_down_time > 0 &&
+        ( get_option<bool>( "ANDROID_HIDE_HOLDS" ) && !is_quick_shortcut_touch && !is_radial_touch &&
+          finger_down_time > 0 &&
           SDL_GetTicks() - finger_down_time >= static_cast<Uint64>(
               get_option<int>( "ANDROID_INITIAL_DELAY" ) ) ) ) { // player is swipe + holding in a direction
         return;
@@ -2655,6 +2673,7 @@ void draw_virtual_joystick()
         SDL_GetTicks() - finger_down_time <= static_cast<uint32_t>
         ( get_option<int>( "ANDROID_INITIAL_DELAY" ) ) ||
         is_quick_shortcut_touch ||
+        is_radial_touch ||
         is_two_finger_touch ) {
         return;
     }
@@ -2817,6 +2836,1145 @@ void handle_finger_input( Uint64 ticks )
                 // First tap detected, waiting to decide whether it's a single or a double tap input
                 last_tap_time = ticks;
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bottom HUD action bar with a vertical "MORE" menu and an in-game settings page.
+//
+// - The bar sits at the bottom of the screen in gameplay (DEFAULTMODE) and replaces the
+//   old quick shortcut bar there. Menus and prompts still use the old shortcut bar.
+// - Every button runs a real game action through the player's own keybinding for it
+//   (choose_best_key_for_action), and the key shown under each label is that keybinding.
+// - MORE opens a vertical list above the bar. While it is open it swallows all touches, so
+//   nothing reaches the game underneath. Tap outside it, or the X, to close.
+// - The SET button in the menu header opens settings: button size, button opacity, menu
+//   opacity, enable/disable each action, bar or menu placement, and order.
+// - Settings are saved to action_bar.cfg in the app's private storage.
+// - Icons come from hud_icons.png (next to joystick.png). Without it the bar is text-only.
+// ---------------------------------------------------------------------------
+void android_vibrate();
+
+struct hud_def {
+    action_id act;
+    const char *label; // full name, shown in the menu
+    const char *shortl; // short name, shown on the bar
+    int ic; // icon column in hud_icons.png
+    int ir; // icon row
+    Uint8 r; // accent colour
+    Uint8 g;
+    Uint8 b;
+};
+
+// The first 8 are the default bar buttons, the rest start in the MORE menu.
+static const hud_def hud_defs[] = {
+    { ACTION_INVENTORY, "Inventory", "INV", 0, 0, 126, 217, 87 },
+    { ACTION_EXAMINE, "Examine", "EXAMINE", 3, 0, 176, 132, 245 },
+    { ACTION_CRAFT, "Crafting", "CRAFT", 1, 0, 224, 165, 38 },
+    { ACTION_MAP, "Map", "MAP", 2, 0, 74, 163, 240 },
+    { ACTION_AUTOATTACK, "Attack", "ATTACK", 3, 1, 229, 83, 75 },
+    { ACTION_WIELD, "Wield", "WIELD", 0, 2, 240, 146, 43 },
+    { ACTION_PICKUP, "Pick Up", "PICK UP", 1, 2, 200, 200, 200 },
+    { ACTION_PAUSE, "Wait", "WAIT", 0, 1, 127, 179, 230 },
+    { ACTION_CONTROL_VEHICLE, "Vehicle Controls", "VEHICLE", 4, 0, 60, 200, 180 },
+    { ACTION_PL_INFO, "Character", "CHAR", 1, 1, 139, 211, 232 },
+    { ACTION_LOOK, "Look Around", "LOOK", 2, 1, 198, 224, 74 },
+    { ACTION_FIRE, "Fire / Aim", "FIRE", 4, 1, 255, 122, 89 },
+    { ACTION_DROP, "Drop", "DROP", 2, 2, 224, 138, 79 },
+    { ACTION_SLEEP, "Sleep", "SLEEP", 3, 2, 142, 160, 255 },
+    { ACTION_SAVE, "Save & Quit", "SAVE", 4, 2, 242, 138, 178 },
+    { ACTION_WAIT, "Rest / Wait...", "REST", 0, 1, 127, 179, 230 }
+};
+static const int hud_def_count = static_cast<int>( sizeof( hud_defs ) / sizeof( hud_defs[0] ) );
+static const int hud_default_bar_count = 8;
+static const int hud_setting_rows = 4; // size, button opacity, menu opacity, reset
+
+struct hud_entry {
+    int def; // index into hud_defs
+    bool enabled;
+    bool in_bar;
+};
+
+static std::vector<hud_entry> hud_entries; // the order here is the display order
+static int hud_size_pct = 100;
+static int hud_btn_opacity = 85;
+static int hud_menu_opacity = 90;
+static bool hud_loaded = false;
+
+static bool hud_touch = false; // the current touch belongs to the HUD (bar or menu)
+static bool hud_menu_target = false; // menu wants to be open
+static float hud_anim = 0.0f; // 0 closed .. 1 open
+static Uint64 hud_anim_ticks = 0;
+static int hud_view = 0; // 0 = action list, 1 = settings
+static float hud_scroll = 0.0f;
+static bool hud_dragging = false;
+static bool hud_down_in_list = false;
+static float hud_down_y = 0.0f;
+static float hud_last_y = 0.0f;
+static int hud_press = -2; // bar button under the finger at touch start: -2 none, -1 MORE, else entry index
+
+static void hud_set_defaults()
+{
+    hud_size_pct = 100;
+    hud_btn_opacity = 85;
+    hud_menu_opacity = 90;
+    hud_entries.clear();
+    for( int i = 0; i < hud_def_count; i++ ) {
+        hud_entries.push_back( { i, true, i < hud_default_bar_count } );
+    }
+}
+
+static std::string hud_config_path()
+{
+    std::string path;
+    char *p = SDL_GetPrefPath( "CataclysmBN", "TouchHUD" );
+    if( p ) {
+        path = p;
+        SDL_free( p );
+        path += "action_bar.cfg";
+    }
+    return path;
+}
+
+static void hud_save()
+{
+    const std::string path = hud_config_path();
+    if( path.empty() ) {
+        return;
+    }
+    std::ofstream out( path.c_str(), std::ios::trunc );
+    if( !out ) {
+        return;
+    }
+    out << "version=1\n";
+    out << "size=" << hud_size_pct << "\n";
+    out << "button_opacity=" << hud_btn_opacity << "\n";
+    out << "menu_opacity=" << hud_menu_opacity << "\n";
+    for( const hud_entry &e : hud_entries ) {
+        out << "action=" << action_ident( hud_defs[e.def].act ) << "," << ( e.enabled ? 1 : 0 ) << "," <<
+            ( e.in_bar ? 1 : 0 ) << "\n";
+    }
+}
+
+static void hud_load()
+{
+    hud_set_defaults();
+    const std::string path = hud_config_path();
+    if( path.empty() ) {
+        return;
+    }
+    std::ifstream in( path.c_str() );
+    if( !in ) {
+        return; // first run: keep the defaults
+    }
+    std::vector<hud_entry> loaded;
+    std::string line;
+    while( std::getline( in, line ) ) {
+        const size_t eq = line.find( '=' );
+        if( eq == std::string::npos ) {
+            continue;
+        }
+        const std::string key = line.substr( 0, eq );
+        const std::string val = line.substr( eq + 1 );
+        if( key == "size" ) {
+            hud_size_pct = std::max( 70, std::min( 150, std::atoi( val.c_str() ) ) );
+        } else if( key == "button_opacity" ) {
+            hud_btn_opacity = std::max( 20, std::min( 100, std::atoi( val.c_str() ) ) );
+        } else if( key == "menu_opacity" ) {
+            hud_menu_opacity = std::max( 30, std::min( 100, std::atoi( val.c_str() ) ) );
+        } else if( key == "action" ) {
+            const size_t c1 = val.find( ',' );
+            const size_t c2 = c1 == std::string::npos ? c1 : val.find( ',', c1 + 1 );
+            if( c2 == std::string::npos || c2 + 1 >= val.size() ) {
+                continue;
+            }
+            const std::string ident = val.substr( 0, c1 );
+            for( int i = 0; i < hud_def_count; i++ ) {
+                if( action_ident( hud_defs[i].act ) != ident ) {
+                    continue;
+                }
+                bool seen = false;
+                for( const hud_entry &e : loaded ) {
+                    seen = seen || e.def == i;
+                }
+                if( !seen ) {
+                    loaded.push_back( { i, val[c1 + 1] == '1', val[c2 + 1] == '1' } );
+                }
+                break;
+            }
+        }
+    }
+    if( loaded.empty() ) {
+        return;
+    }
+    // actions that are not in the file yet (for example ones added in a newer version)
+    for( int i = 0; i < hud_def_count; i++ ) {
+        bool seen = false;
+        for( const hud_entry &e : loaded ) {
+            seen = seen || e.def == i;
+        }
+        if( !seen ) {
+            loaded.push_back( { i, true, false } );
+        }
+    }
+    hud_entries = loaded;
+}
+
+static void hud_ensure_loaded()
+{
+    if( !hud_loaded ) {
+        hud_loaded = true;
+        hud_load();
+    }
+}
+
+static void hud_load_icons()
+{
+    if( hud_icons_tried ) {
+        return;
+    }
+    hud_icons_tried = true;
+    try {
+        auto surface = load_image( "android/hud_icons.png" );
+        if( surface ) {
+            hud_icons = CreateTextureFromSurface( renderer, surface );
+        }
+    } catch( ... ) {
+        // no icon sheet: the bar falls back to text only
+    }
+}
+
+bool hud_active()
+{
+    return quick_shortcuts_enabled && touch_input_context.get_category() == "DEFAULTMODE" &&
+           !SDL_TextInputActive( ::window.get() );
+}
+
+static bool hud_menu_visible()
+{
+    return hud_menu_target || hud_anim > 0.0f;
+}
+
+struct hud_metrics_t {
+    float dp; // pixels per dp (1 dp is about 1/160 inch)
+    float k; // user size scale
+    float tscale; // text scale
+    float line; // height of one text line
+    float ic; // icon size on the bar
+    float pad;
+    float bw; // nominal button width
+    float bh; // button height
+    float bar_h;
+    float bar_y;
+    int cap; // how many buttons fit on the bar, not counting MORE
+};
+
+static hud_metrics_t get_hud_metrics()
+{
+    hud_metrics_t m;
+    m.dp = std::max( 1.0f, android_get_display_density() );
+    m.k = hud_size_pct * 0.01f;
+    // text is about 10 dp tall, in steps of half a size so it stays readable
+    m.tscale = std::max( 1.0f, std::floor( 10.0f * m.dp * m.k / font->height * 2.0f ) / 2.0f );
+    m.line = font->height * m.tscale;
+    m.pad = std::floor( 4.0f * m.dp );
+    m.bw = std::floor( 64.0f * m.dp * m.k );
+    m.ic = std::floor( 26.0f * m.dp * m.k );
+    m.bh = std::floor( m.ic + 2.0f * m.line + 6.0f * m.dp );
+    m.bar_h = m.bh + 2.0f * m.pad;
+    // never let the bar take more than about a sixth of the screen height: shrink the icons instead
+    const float max_bar = 0.17f * WindowHeight;
+    const float spare = m.ic - 16.0f * m.dp;
+    if( m.bar_h > max_bar && spare > 0.0f ) {
+        m.ic -= std::min( m.bar_h - max_bar, spare );
+        m.bh = std::floor( m.ic + 2.0f * m.line + 6.0f * m.dp );
+        m.bar_h = m.bh + 2.0f * m.pad;
+    }
+    m.bar_y = static_cast<float>( WindowHeight ) - m.bar_h;
+    m.cap = std::max( 1, static_cast<int>( std::floor( ( WindowWidth - 2.0f * m.pad ) /
+                                           ( 42.0f * m.dp * m.k ) ) ) - 1 );
+    return m;
+}
+
+float hud_bar_height_reserved()
+{
+    hud_ensure_loaded();
+    if( !font ) {
+        return 0.0f;
+    }
+    return get_hud_metrics().bar_h;
+}
+
+// splits the enabled actions into the bar and the MORE menu (extra bar actions that do not fit spill over)
+static void hud_build_lists( const hud_metrics_t &m, std::vector<int> &bar, std::vector<int> &menu )
+{
+    bar.clear();
+    menu.clear();
+    for( size_t i = 0; i < hud_entries.size(); i++ ) {
+        if( !hud_entries[i].enabled ) {
+            continue;
+        }
+        if( hud_entries[i].in_bar && static_cast<int>( bar.size() ) < m.cap ) {
+            bar.push_back( static_cast<int>( i ) );
+        } else {
+            menu.push_back( static_cast<int>( i ) );
+        }
+    }
+}
+
+struct hud_bar_layout_t {
+    float x0;
+    float cw;
+    float gap;
+    int n; // buttons including MORE
+};
+
+static hud_bar_layout_t get_hud_bar_layout( const hud_metrics_t &m, int bar_count )
+{
+    hud_bar_layout_t l;
+    l.n = bar_count + 1;
+    l.gap = std::floor( 3.0f * m.dp );
+    l.cw = std::min( ( WindowWidth - 2.0f * m.pad ) / l.n, m.bw * 1.5f );
+    l.x0 = ( WindowWidth - l.cw * l.n ) * 0.5f;
+    return l;
+}
+
+static SDL_FRect hud_button_rect( const hud_metrics_t &m, const hud_bar_layout_t &l, int i )
+{
+    SDL_FRect r = { l.x0 + i * l.cw + l.gap, m.bar_y + m.pad, l.cw - 2.0f * l.gap, m.bh };
+    return r;
+}
+
+// -2 nothing, -1 the MORE button, otherwise the entry index
+static int hud_bar_hit( float x, float y, const hud_metrics_t &m, const hud_bar_layout_t &l,
+                        const std::vector<int> &bar )
+{
+    if( y < m.bar_y ) {
+        return -2;
+    }
+    for( int i = 0; i < l.n; i++ ) {
+        const SDL_FRect r = hud_button_rect( m, l, i );
+        if( x >= r.x - l.gap && x <= r.x + r.w + l.gap ) {
+            return i == l.n - 1 ? -1 : bar[i];
+        }
+    }
+    return -2;
+}
+
+struct hud_geo_t {
+    float x;
+    float y; // top of the fully open panel
+    float w;
+    float h;
+    float bottom;
+    float hdr_h;
+    float ih; // row height
+    float list_y;
+    float list_h;
+};
+
+static int hud_row_count( const std::vector<int> &menu )
+{
+    return hud_view == 1 ? hud_setting_rows + static_cast<int>( hud_entries.size() ) :
+           static_cast<int>( menu.size() );
+}
+
+static hud_geo_t get_hud_geo( const hud_metrics_t &m, int rows, float right )
+{
+    hud_geo_t geo;
+    geo.ih = std::floor( std::max( 46.0f * m.dp * m.k, m.line + 16.0f * m.dp ) );
+    geo.hdr_h = geo.ih;
+    const float gap = std::floor( 6.0f * m.dp );
+    geo.w = std::min( WindowWidth - 2.0f * m.pad, ( hud_view == 1 ? 360.0f : 250.0f ) * m.dp * m.k );
+    const float avail = std::min( m.bar_y - gap - std::floor( 8.0f * m.dp ), 0.8f * WindowHeight );
+    geo.h = std::max( geo.hdr_h, std::min( geo.hdr_h + rows * geo.ih, avail ) );
+    geo.bottom = m.bar_y - gap;
+    geo.y = geo.bottom - geo.h;
+    geo.x = std::max( m.pad, std::min( right - geo.w, WindowWidth - m.pad - geo.w ) );
+    geo.list_y = geo.y + geo.hdr_h;
+    geo.list_h = geo.h - geo.hdr_h;
+    return geo;
+}
+
+static float hud_more_right( const hud_metrics_t &m, const hud_bar_layout_t &l )
+{
+    const SDL_FRect r = hud_button_rect( m, l, l.n - 1 );
+    return r.x + r.w;
+}
+
+static SDL_FRect hud_close_rect( const hud_geo_t &geo )
+{
+    SDL_FRect r = { geo.x + geo.w - geo.hdr_h, geo.y, geo.hdr_h, geo.hdr_h };
+    return r;
+}
+
+static SDL_FRect hud_mode_rect( const hud_geo_t &geo ) // SET in the list view, BACK in settings
+{
+    const float w = hud_view == 1 ? geo.hdr_h * 1.6f : geo.hdr_h;
+    SDL_FRect r = { geo.x + geo.w - geo.hdr_h - w, geo.y, w, geo.hdr_h };
+    return r;
+}
+
+static SDL_FRect hud_entry_btn_rect( const hud_geo_t &geo, float pad, int k ) // k: 0 ON/OFF, 1 BAR/MENU, 2 up, 3 down
+{
+    const float bt = std::floor( geo.ih * 1.1f );
+    SDL_FRect r = { geo.x + geo.w - pad - ( 4 - k ) * bt, 0.0f, bt, geo.ih };
+    return r;
+}
+
+static SDL_FRect hud_stepper_rect( const hud_geo_t &geo, float pad, int k ) // k: 0 minus, 1 plus
+{
+    SDL_FRect r = { geo.x + geo.w - pad - ( 2 - k ) * geo.ih, 0.0f, geo.ih, geo.ih };
+    return r;
+}
+
+static void hud_clamp_scroll()
+{
+    const hud_metrics_t m = get_hud_metrics();
+    std::vector<int> bar;
+    std::vector<int> menu;
+    hud_build_lists( m, bar, menu );
+    const hud_bar_layout_t l = get_hud_bar_layout( m, static_cast<int>( bar.size() ) );
+    const hud_geo_t geo = get_hud_geo( m, hud_row_count( menu ), hud_more_right( m, l ) );
+    const float max_scroll = std::max( 0.0f, hud_row_count( menu ) * geo.ih - geo.list_h );
+    hud_scroll = std::max( 0.0f, std::min( hud_scroll, max_scroll ) );
+}
+
+static void hud_open_menu()
+{
+    hud_menu_target = true;
+    hud_view = 0;
+    hud_scroll = 0.0f;
+    android_vibrate();
+}
+
+static void hud_close_menu()
+{
+    if( hud_view == 1 ) {
+        hud_save();
+    }
+    hud_menu_target = false;
+}
+
+// run the real game action, through the player's own keybinding for it
+static void hud_exec( int entry )
+{
+    const hud_def &d = hud_defs[hud_entries[entry].def];
+    const int key = choose_best_key_for_action( action_ident( d.act ), "DEFAULTMODE" );
+    if( key > 0 ) {
+        last_input = input_event( key, input_event_t::keyboard );
+    } else {
+        android_vibrate(); // no key is bound to this action
+    }
+}
+
+static std::string hud_key_label( const hud_def &d )
+{
+    const int key = choose_best_key_for_action( action_ident( d.act ), "DEFAULTMODE" );
+    if( key <= 0 ) {
+        return "";
+    }
+    const std::string name = inp_mngr.get_keyname( key, input_event_t::keyboard );
+    return name.empty() ? "" : "[" + name + "]";
+}
+
+// advances the open/close animation; returns true while it is still moving
+static bool hud_update( Uint64 ticks )
+{
+    const float target = hud_menu_target ? 1.0f : 0.0f;
+    if( hud_anim == target ) {
+        hud_anim_ticks = ticks;
+        return false;
+    }
+    float dt = hud_anim_ticks == 0 ? 16.0f : static_cast<float>( ticks - hud_anim_ticks );
+    dt = std::min( dt, 50.0f );
+    hud_anim_ticks = ticks;
+    const float step = dt / 140.0f;
+    if( hud_anim < target ) {
+        hud_anim = std::min( target, hud_anim + step );
+    } else {
+        hud_anim = std::max( target, hud_anim - step );
+    }
+    if( hud_anim == 0.0f && !hud_menu_target ) {
+        hud_view = 0;
+        hud_scroll = 0.0f;
+    }
+    return true;
+}
+
+// Does a touch starting here belong to the HUD? While the menu is open, every touch does.
+static bool hud_touch_begins( float x, float y )
+{
+    hud_ensure_loaded();
+    if( !hud_active() ) {
+        if( hud_menu_visible() ) {
+            hud_menu_target = false;
+            hud_anim = 0.0f;
+            hud_view = 0;
+        }
+        return false;
+    }
+    const hud_metrics_t m = get_hud_metrics();
+    std::vector<int> bar;
+    std::vector<int> menu;
+    hud_build_lists( m, bar, menu );
+    const hud_bar_layout_t l = get_hud_bar_layout( m, static_cast<int>( bar.size() ) );
+    hud_press = hud_bar_hit( x, y, m, l, bar );
+    hud_dragging = false;
+    hud_down_in_list = false;
+    hud_down_y = y;
+    hud_last_y = y;
+    if( hud_menu_visible() ) {
+        const hud_geo_t geo = get_hud_geo( m, hud_row_count( menu ), hud_more_right( m, l ) );
+        hud_down_in_list = x >= geo.x && x <= geo.x + geo.w && y >= geo.list_y && y <= geo.bottom;
+        return true; // modal: the game underneath never sees this touch
+    }
+    return y >= m.bar_y;
+}
+
+static void hud_on_motion( float x, float y )
+{
+    ( void )x;
+    if( !hud_menu_visible() || !hud_down_in_list ) {
+        return;
+    }
+    const float slop = 10.0f * std::max( 1.0f, android_get_display_density() );
+    if( !hud_dragging && std::abs( y - hud_down_y ) > slop ) {
+        hud_dragging = true;
+        hud_last_y = y;
+    }
+    if( hud_dragging ) {
+        hud_scroll -= y - hud_last_y;
+        hud_last_y = y;
+        hud_clamp_scroll();
+    }
+}
+
+static void hud_step_value( int &value, int step, int lo, int hi )
+{
+    value = std::max( lo, std::min( hi, value + step ) );
+}
+
+static void hud_on_release()
+{
+    const hud_metrics_t m = get_hud_metrics();
+    std::vector<int> bar;
+    std::vector<int> menu;
+    hud_build_lists( m, bar, menu );
+    const hud_bar_layout_t l = get_hud_bar_layout( m, static_cast<int>( bar.size() ) );
+    const float x = finger_curr_x;
+    const float y = finger_curr_y;
+
+    if( !hud_menu_visible() ) {
+        const int hit = hud_bar_hit( x, y, m, l, bar );
+        if( hit != -2 && hit == hud_press ) {
+            if( hit == -1 ) {
+                hud_open_menu();
+            } else {
+                hud_exec( hit );
+            }
+        }
+        hud_press = -2;
+        return;
+    }
+
+    hud_press = -2;
+    if( hud_dragging ) {
+        hud_dragging = false;
+        return; // that was a scroll, not a tap
+    }
+    const hud_geo_t geo = get_hud_geo( m, hud_row_count( menu ), hud_more_right( m, l ) );
+    const bool in_panel = x >= geo.x && x <= geo.x + geo.w && y >= geo.y && y <= geo.bottom;
+    if( !in_panel ) {
+        hud_close_menu(); // tap outside closes the menu
+        return;
+    }
+    if( y < geo.list_y ) {
+        const SDL_FRect cr = hud_close_rect( geo );
+        const SDL_FRect mr = hud_mode_rect( geo );
+        if( x >= cr.x ) {
+            hud_close_menu();
+        } else if( x >= mr.x ) {
+            if( hud_view == 0 ) {
+                hud_view = 1;
+            } else {
+                hud_view = 0;
+                hud_save();
+            }
+            hud_scroll = 0.0f;
+        }
+        return;
+    }
+    const int rows = hud_row_count( menu );
+    const int r = static_cast<int>( std::floor( ( y - geo.list_y + hud_scroll ) / geo.ih ) );
+    if( r < 0 || r >= rows ) {
+        return;
+    }
+    if( hud_view == 0 ) {
+        hud_exec( menu[r] );
+        hud_close_menu(); // close after selecting
+        return;
+    }
+    // settings page
+    const float pad = std::floor( 6.0f * m.dp );
+    const SDL_FRect minus = hud_stepper_rect( geo, pad, 0 );
+    const bool on_minus = x >= minus.x && x < minus.x + minus.w;
+    const bool on_plus = x >= minus.x + minus.w;
+    bool changed = true;
+    if( r == 0 ) {
+        if( on_minus || on_plus ) {
+            hud_step_value( hud_size_pct, on_plus ? 10 : -10, 70, 150 );
+        } else {
+            changed = false;
+        }
+    } else if( r == 1 ) {
+        if( on_minus || on_plus ) {
+            hud_step_value( hud_btn_opacity, on_plus ? 5 : -5, 20, 100 );
+        } else {
+            changed = false;
+        }
+    } else if( r == 2 ) {
+        if( on_minus || on_plus ) {
+            hud_step_value( hud_menu_opacity, on_plus ? 5 : -5, 30, 100 );
+        } else {
+            changed = false;
+        }
+    } else if( r == 3 ) {
+        hud_set_defaults();
+    } else {
+        const int j = r - hud_setting_rows;
+        int k = -1;
+        for( int i = 0; i < 4; i++ ) {
+            const SDL_FRect br = hud_entry_btn_rect( geo, pad, i );
+            if( x >= br.x && x < br.x + br.w ) {
+                k = i;
+            }
+        }
+        if( k == 0 ) {
+            hud_entries[j].enabled = !hud_entries[j].enabled;
+        } else if( k == 1 ) {
+            hud_entries[j].in_bar = !hud_entries[j].in_bar;
+        } else if( k == 2 && j > 0 ) {
+            std::swap( hud_entries[j], hud_entries[j - 1] );
+        } else if( k == 3 && j + 1 < static_cast<int>( hud_entries.size() ) ) {
+            std::swap( hud_entries[j], hud_entries[j + 1] );
+        } else {
+            changed = false;
+        }
+    }
+    if( changed ) {
+        hud_save();
+        android_vibrate();
+        hud_clamp_scroll();
+    }
+}
+
+// ---- drawing ----
+
+static void draw_hud_text( const std::string &text, float x, float y, float max_w, float scale,
+                           int align, float opacity = 1.0f )
+{
+    if( text.empty() ) {
+        return;
+    }
+    const float full_w = font->width * utf8_width( text ) * scale;
+    float s2 = scale;
+    if( full_w > max_w && max_w > 0.0f ) {
+        s2 = scale * max_w / full_w; // shrink to fit
+    }
+    const float w = font->width * utf8_width( text ) * s2;
+    float px = x;
+    if( align == 1 ) {
+        px = x + ( max_w - w ) * 0.5f;
+    } else if( align == 2 ) {
+        px = x + max_w - w;
+    }
+    SDL_SetRenderScale( renderer.get(), s2, s2 );
+    const int ix = static_cast<int>( px / s2 );
+    const int iy = static_cast<int>( y / s2 );
+    font->OutputChar( renderer, geometry, text, point( ix + 1, iy + 1 ), 0,
+                      get_option<int>( "ANDROID_SHORTCUT_OPACITY_SHADOW" ) * 0.01f * opacity );
+    font->OutputChar( renderer, geometry, text, point( ix, iy ),
+                      get_option<int>( "ANDROID_SHORTCUT_COLOR" ),
+                      get_option<int>( "ANDROID_SHORTCUT_OPACITY_FG" ) * 0.01f * opacity );
+    SDL_SetRenderScale( renderer.get(), 1.0f, 1.0f );
+}
+
+static void hud_draw_icon( int col, int row, const SDL_FRect &dst, Uint8 r, Uint8 g, Uint8 b,
+                           Uint8 a )
+{
+    if( !hud_icons ) {
+        return;
+    }
+    const SDL_FRect src = { col * 96.0f, row * 96.0f, 96.0f, 96.0f };
+    SDL_SetTextureColorMod( hud_icons.get(), r, g, b );
+    SDL_SetTextureAlphaMod( hud_icons.get(), a );
+    SDL_RenderTexture( renderer.get(), hud_icons.get(), &src, &dst );
+}
+
+static void hud_fill( const SDL_FRect &r, Uint8 cr, Uint8 cg, Uint8 cb, Uint8 ca )
+{
+    SDL_FRect rect = r;
+    SetRenderDrawColor( renderer, cr, cg, cb, ca );
+    RenderFillRect( renderer, &rect );
+}
+
+static void hud_outline( const SDL_FRect &r, float t, Uint8 cr, Uint8 cg, Uint8 cb, Uint8 ca )
+{
+    hud_fill( { r.x, r.y, r.w, t }, cr, cg, cb, ca );
+    hud_fill( { r.x, r.y + r.h - t, r.w, t }, cr, cg, cb, ca );
+    hud_fill( { r.x, r.y, t, r.h }, cr, cg, cb, ca );
+    hud_fill( { r.x + r.w - t, r.y, t, r.h }, cr, cg, cb, ca );
+}
+
+static void hud_set_clip( float x, float y, float w, float h )
+{
+    SDL_Rect clip = { static_cast<int>( x ), static_cast<int>( y ), static_cast<int>( w ),
+                      static_cast<int>( std::max( 0.0f, h ) )
+                    };
+    SDL_SetRenderClipRect( renderer.get(), &clip );
+}
+
+static void hud_draw_bar_button( const hud_metrics_t &m, const SDL_FRect &r, int icon_col, int icon_row,
+                                 Uint8 cr, Uint8 cg, Uint8 cb, const std::string &label,
+                                 const std::string &key, bool pressed )
+{
+    const Uint8 alpha = static_cast<Uint8>( hud_btn_opacity * 2.55f );
+    if( hud_icons ) {
+        hud_draw_icon( 1, 3, r, cr, cg, cb, alpha ); // rounded frame, tinted
+    } else {
+        hud_fill( r, 0, 0, 0, alpha );
+        hud_outline( r, std::max( 1.0f, std::floor( m.dp * 0.75f ) ), cr, cg, cb, 255 );
+    }
+    const float line = m.line;
+    const float ic = std::min( m.ic, r.w - 4.0f );
+    const SDL_FRect icon = { r.x + ( r.w - ic ) * 0.5f, r.y + 3.0f * m.dp + ( m.ic - ic ), ic, ic };
+    hud_draw_icon( icon_col, icon_row, icon, 255, 255, 255, 255 );
+    const float ty = r.y + 3.0f * m.dp + m.ic;
+    draw_hud_text( label, r.x + 2.0f, ty, r.w - 4.0f, m.tscale, 1 );
+    draw_hud_text( key, r.x + 2.0f, ty + line, r.w - 4.0f, m.tscale, 1, 0.8f );
+    if( pressed ) {
+        SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_BLEND );
+        hud_fill( r, 255, 255, 255, 70 );
+        SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_NONE );
+    }
+}
+
+static void hud_draw_menu( const hud_metrics_t &m, const hud_geo_t &geo, const std::vector<int> &menu )
+{
+    const float t = hud_anim;
+    const float e = t * t * ( 3.0f - 2.0f * t ); // smooth in and out
+    const float vis_h = geo.h * e;
+    if( vis_h < 2.0f ) {
+        return;
+    }
+    const float vis_y = geo.bottom - vis_h;
+    const Uint8 pa = static_cast<Uint8>( hud_menu_opacity * 2.55f );
+    const float bd = std::max( 1.0f, std::floor( m.dp * 0.75f ) );
+    const float pad = std::floor( 6.0f * m.dp );
+    const float line = font->height * m.tscale;
+    const SDL_FRect panel = { geo.x, vis_y, geo.w, vis_h };
+
+    SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_BLEND );
+    hud_fill( panel, 10, 12, 16, pa );
+    hud_outline( panel, bd, 110, 110, 110, 255 );
+    SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_NONE );
+
+    // everything below is anchored to the fully open panel and revealed from the bottom up
+    hud_set_clip( geo.x, vis_y, geo.w, vis_h );
+
+    // header
+    SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_BLEND );
+    hud_fill( { geo.x, geo.y, geo.w, geo.hdr_h }, 0, 0, 0, pa );
+    const SDL_FRect cr = hud_close_rect( geo );
+    const SDL_FRect mr = hud_mode_rect( geo );
+    hud_outline( cr, bd, 110, 110, 110, 255 );
+    hud_outline( mr, bd, 110, 110, 110, 255 );
+    SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_NONE );
+    const float hy = geo.y + ( geo.hdr_h - line ) * 0.5f;
+    draw_hud_text( hud_view == 1 ? "SETTINGS" : "MORE ACTIONS", geo.x + pad * 2.0f, hy,
+                   mr.x - geo.x - pad * 3.0f, m.tscale, 0 );
+    draw_hud_text( hud_view == 1 ? "BACK" : "SET", mr.x, hy, mr.w, m.tscale, 1 );
+    draw_hud_text( "X", cr.x, hy, cr.w, m.tscale, 1 );
+
+    // list
+    const float clip_y = std::max( vis_y, geo.list_y );
+    hud_set_clip( geo.x, clip_y, geo.w, geo.bottom - clip_y );
+    const int rows = hud_row_count( menu );
+    const int down_row = hud_touch && !hud_dragging && hud_down_in_list ?
+                         static_cast<int>( std::floor( ( hud_down_y - geo.list_y + hud_scroll ) / geo.ih ) ) : -1;
+    for( int r = 0; r < rows; r++ ) {
+        const float ry = geo.list_y + r * geo.ih - hud_scroll;
+        if( ry + geo.ih < geo.list_y || ry > geo.bottom ) {
+            continue;
+        }
+        const float ty = ry + ( geo.ih - line ) * 0.5f;
+        const SDL_FRect row = { geo.x + bd, ry, geo.w - 2.0f * bd, geo.ih };
+        SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_BLEND );
+        hud_fill( { row.x, ry + geo.ih - 1.0f, row.w, 1.0f }, 80, 80, 80, 255 );
+        if( r == down_row ) {
+            hud_fill( row, 255, 255, 255, 50 );
+        }
+        SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_NONE );
+
+        const float ic = std::floor( geo.ih * 0.7f );
+        const SDL_FRect icon = { geo.x + pad, ry + ( geo.ih - ic ) * 0.5f, ic, ic };
+        const float text_x = hud_icons ? icon.x + ic + pad : geo.x + pad * 2.0f;
+
+        if( hud_view == 0 ) {
+            const hud_def &d = hud_defs[hud_entries[menu[r]].def];
+            hud_draw_icon( d.ic, d.ir, icon, 255, 255, 255, 255 );
+            const std::string key = hud_key_label( d );
+            const float kw = font->width * utf8_width( key ) * m.tscale;
+            draw_hud_text( d.label, text_x, ty, geo.x + geo.w - text_x - kw - pad * 2.0f, m.tscale, 0 );
+            draw_hud_text( key, geo.x + geo.w - pad - kw, ty, kw, m.tscale, 2, 0.8f );
+            continue;
+        }
+
+        // settings rows
+        if( r < 3 ) {
+            static const char *names[3] = { "Button size", "Button opacity", "Menu opacity" };
+            const int value = r == 0 ? hud_size_pct : ( r == 1 ? hud_btn_opacity : hud_menu_opacity );
+            const SDL_FRect minus = hud_stepper_rect( geo, pad, 0 );
+            const SDL_FRect plus = hud_stepper_rect( geo, pad, 1 );
+            SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_BLEND );
+            hud_outline( { minus.x, ry + 2.0f, minus.w, geo.ih - 4.0f }, bd, 140, 140, 140, 255 );
+            hud_outline( { plus.x, ry + 2.0f, plus.w, geo.ih - 4.0f }, bd, 140, 140, 140, 255 );
+            SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_NONE );
+            draw_hud_text( "-", minus.x, ty, minus.w, m.tscale, 1 );
+            draw_hud_text( "+", plus.x, ty, plus.w, m.tscale, 1 );
+            draw_hud_text( std::to_string( value ) + "%", minus.x - geo.ih * 1.4f, ty, geo.ih * 1.3f,
+                           m.tscale, 2 );
+            draw_hud_text( names[r], geo.x + pad * 2.0f, ty, minus.x - geo.ih * 1.5f - geo.x - pad * 2.0f,
+                           m.tscale, 0 );
+        } else if( r == 3 ) {
+            draw_hud_text( "Reset to defaults", geo.x + pad * 2.0f, ty, geo.w - pad * 4.0f, m.tscale, 0 );
+        } else {
+            const hud_entry &en = hud_entries[r - hud_setting_rows];
+            const hud_def &d = hud_defs[en.def];
+            const float dim = en.enabled ? 1.0f : 0.45f;
+            hud_draw_icon( d.ic, d.ir, icon, 255, 255, 255, en.enabled ? 255 : 110 );
+            static const int btn_count = 4;
+            const SDL_FRect first = hud_entry_btn_rect( geo, pad, 0 );
+            draw_hud_text( d.label, text_x, ty, first.x - text_x - pad, m.tscale, 0, dim );
+            const char *texts[btn_count] = { en.enabled ? "ON" : "OFF", en.in_bar ? "BAR" : "MENU", "^", "v" };
+            SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_BLEND );
+            for( int k = 0; k < btn_count; k++ ) {
+                SDL_FRect br = hud_entry_btn_rect( geo, pad, k );
+                br.y = ry + 2.0f;
+                br.h = geo.ih - 4.0f;
+                hud_outline( br, bd, 140, 140, 140, 255 );
+            }
+            SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_NONE );
+            for( int k = 0; k < btn_count; k++ ) {
+                const SDL_FRect br = hud_entry_btn_rect( geo, pad, k );
+                draw_hud_text( texts[k], br.x, ty, br.w, m.tscale, 1 );
+            }
+        }
+    }
+    SDL_SetRenderClipRect( renderer.get(), nullptr );
+}
+
+void draw_hud()
+{
+    hud_ensure_loaded();
+    if( !hud_active() ) {
+        if( hud_menu_visible() ) {
+            hud_menu_target = false;
+            hud_anim = 0.0f;
+            hud_view = 0;
+        }
+        return;
+    }
+    hud_load_icons();
+
+    const hud_metrics_t m = get_hud_metrics();
+    std::vector<int> bar;
+    std::vector<int> menu;
+    hud_build_lists( m, bar, menu );
+    const hud_bar_layout_t l = get_hud_bar_layout( m, static_cast<int>( bar.size() ) );
+
+    // the bar background
+    SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_BLEND );
+    hud_fill( { 0.0f, m.bar_y, static_cast<float>( WindowWidth ), m.bar_h }, 0, 0, 0,
+              static_cast<Uint8>( std::min( 230.0f, hud_btn_opacity * 2.55f * 0.8f ) ) );
+    SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_NONE );
+
+    for( int i = 0; i < l.n; i++ ) {
+        const SDL_FRect r = hud_button_rect( m, l, i );
+        const bool is_more = i == l.n - 1;
+        const int entry = is_more ? -1 : bar[i];
+        const bool pressed = hud_touch && !hud_dragging && !hud_menu_visible() && hud_press == entry;
+        if( is_more ) {
+            hud_draw_bar_button( m, r, 0, 3, hud_menu_target ? 120 : 230, hud_menu_target ? 160 : 230,
+                                 hud_menu_target ? 255 : 230, "MORE", "", pressed );
+        } else {
+            const hud_def &d = hud_defs[hud_entries[entry].def];
+            hud_draw_bar_button( m, r, d.ic, d.ir, d.r, d.g, d.b, d.shortl, hud_key_label( d ), pressed );
+        }
+    }
+
+    if( hud_menu_visible() ) {
+        const hud_geo_t geo = get_hud_geo( m, hud_row_count( menu ), hud_more_right( m, l ) );
+        hud_draw_menu( m, geo, menu );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Radial action menu: press and hold the ACT button, slide to an action, release.
+// Releasing on "More" switches to the second ring and keeps the menu open, so
+// the next tap picks from it. Releasing in the centre (or far outside) cancels.
+// Each action is run through the player's own keybinding for that action.
+// ---------------------------------------------------------------------------
+void android_vibrate();
+
+struct radial_slot {
+    const char *label;
+    const char *action; // action id; nullptr means the "More" ring toggle
+};
+
+static const radial_slot radial_main_ring[8] = {
+    { "Examine", "examine" },
+    { "Pickup", "pickup" },
+    { "Open", "open" },
+    { "Fire", "fire" },
+    { "Reload", "reload_weapon" },
+    { "Pass", "pause" },
+    { "Inv", "inventory" },
+    { "More", nullptr }
+};
+
+static const radial_slot radial_sub_ring[8] = {
+    { "Craft", "craft" },
+    { "Eat", "eat" },
+    { "Wear", "wear" },
+    { "Wield", "wield" },
+    { "Apply", "apply" },
+    { "Throw", "throw" },
+    { "Smash", "smash" },
+    { "Map", "map" }
+};
+
+static bool radial_open = false; // is the ring on screen?
+static bool radial_sub = false; // showing the second ring?
+static int radial_selected = -1; // slot under the finger, -1 for none
+
+struct radial_metrics_t {
+    float ring_r;
+    float slot_w;
+    float slot_h;
+    float btn;
+    float cx; // centre of the ACT button and of the ring
+    float cy;
+    float dead; // inside this radius nothing is selected
+    float limit; // outside this radius nothing is selected
+};
+
+static radial_metrics_t get_radial_metrics()
+{
+    radial_metrics_t m;
+    const float s = std::max( 1.0f, android_get_display_density() ); // pixels per dp
+    m.ring_r = 105.0f * s;
+    m.slot_w = 68.0f * s;
+    m.slot_h = 40.0f * s;
+    m.btn = 56.0f * s;
+    const float bar_h = std::max( std::floor( s * get_option<int>( "ANDROID_SHORTCUT_HEIGHT" ) ),
+                                  hud_active() ? hud_bar_height_reserved() : 0.0f );
+    const float margin_x = m.ring_r + m.slot_w * 0.5f;
+    const float margin_y = m.ring_r + m.slot_h * 0.5f;
+    m.cx = static_cast<float>( WindowWidth ) - ( margin_x + 8.0f * s );
+    m.cy = static_cast<float>( WindowHeight ) - bar_h - ( margin_y + 8.0f * s );
+    m.cx = std::max( m.cx, margin_x );
+    m.cy = std::max( m.cy, margin_y );
+    m.dead = 0.4f * m.ring_r;
+    m.limit = m.ring_r + m.slot_w;
+    return m;
+}
+
+static void radial_slot_pos( int i, const radial_metrics_t &m, float &x, float &y )
+{
+    const float pi = 3.14159265f;
+    const float ang = -pi * 0.5f + i * ( pi / 4.0f ); // slot 0 is straight up, then clockwise
+    x = m.cx + m.ring_r * std::cos( ang );
+    y = m.cy + m.ring_r * std::sin( ang );
+}
+
+static bool radial_available()
+{
+    return quick_shortcuts_enabled && touch_input_context.get_category() == "DEFAULTMODE" &&
+           !SDL_TextInputActive( ::window.get() ) && !hud_menu_visible();
+}
+
+// which slot (0-7, clockwise from the top) is at this position, -1 for the centre or outside the ring
+static int radial_slot_at( float x, float y )
+{
+    const radial_metrics_t m = get_radial_metrics();
+    const float dx = x - m.cx;
+    const float dy = y - m.cy;
+    const float dist = std::sqrt( dx * dx + dy * dy );
+    if( dist < m.dead || dist > m.limit ) {
+        return -1;
+    }
+    const float pi = 3.14159265f;
+    float rel = std::atan2( dy, dx ) + pi * 0.5f; // 0 is straight up, increasing clockwise
+    while( rel < 0.0f ) {
+        rel += 2.0f * pi;
+    }
+    return static_cast<int>( ( rel + pi / 8.0f ) / ( pi / 4.0f ) ) % 8;
+}
+
+static void radial_update_selection( float x, float y )
+{
+    const int sel = radial_slot_at( x, y );
+    if( sel != radial_selected ) {
+        radial_selected = sel;
+        if( sel >= 0 ) {
+            android_vibrate(); // haptic tick for each slice the thumb passes over
+        }
+    }
+}
+
+static bool radial_button_hit( float x, float y )
+{
+    const radial_metrics_t m = get_radial_metrics();
+    const float half = m.btn * 0.75f; // a bit bigger than what is drawn, easier to hit
+    return std::abs( x - m.cx ) <= half && std::abs( y - m.cy ) <= half;
+}
+
+static void radial_close()
+{
+    radial_open = false;
+    radial_sub = false;
+    radial_selected = -1;
+}
+
+static void radial_open_ring()
+{
+    radial_open = true;
+    radial_sub = false;
+    radial_selected = -1;
+    android_vibrate();
+}
+
+// Does a touch starting here belong to the radial menu? While the ring is open, every touch does.
+static bool radial_touch_begins( float x, float y )
+{
+    if( !radial_open ) {
+        hud_touch = hud_touch_begins( x, y ); // the HUD bar and menu get first pick
+        if( hud_touch ) {
+            return true;
+        }
+    }
+    if( !radial_available() ) {
+        if( radial_open ) {
+            radial_close();
+        }
+        return false;
+    }
+    if( radial_open ) {
+        radial_update_selection( x, y );
+        return true;
+    }
+    return radial_button_hit( x, y );
+}
+
+static void radial_on_release()
+{
+    if( hud_touch ) {
+        hud_on_release();
+        hud_touch = false;
+        return;
+    }
+    if( !radial_open ) {
+        return; // let go before the ring opened, nothing happens
+    }
+    radial_update_selection( finger_curr_x, finger_curr_y );
+    const int sel = radial_selected;
+    if( sel < 0 ) {
+        radial_close();
+        return;
+    }
+    const radial_slot &slot = ( radial_sub ? radial_sub_ring : radial_main_ring )[sel];
+    if( slot.action == nullptr ) {
+        radial_sub = !radial_sub; // "More": switch rings and keep the menu open for the next tap
+        radial_selected = -1;
+        return;
+    }
+    const int key = choose_best_key_for_action( slot.action, "DEFAULTMODE" );
+    if( key > 0 ) {
+        last_input = input_event( key, input_event_t::keyboard );
+    }
+    radial_close();
+}
+
+static void draw_radial_text( const std::string &text, float cx, float cy, float max_w, float max_h )
+{
+    float scale = std::max( 1.0f, std::floor( 0.6f * max_h / font->height ) );
+    scale = std::min( scale, 0.9f * max_w / ( font->width * utf8_width( text ) ) );
+    SDL_SetRenderScale( renderer.get(), scale, scale );
+    const int x = ( cx - ( font->width * utf8_width( text ) ) * scale * 0.5f ) / scale;
+    const int y = ( cy - font->height * scale * 0.5f ) / scale;
+    font->OutputChar( renderer, geometry, text, point( x + 1, y + 1 ), 0,
+                      get_option<int>( "ANDROID_SHORTCUT_OPACITY_SHADOW" ) * 0.01f );
+    font->OutputChar( renderer, geometry, text, point( x, y ),
+                      get_option<int>( "ANDROID_SHORTCUT_COLOR" ),
+                      get_option<int>( "ANDROID_SHORTCUT_OPACITY_FG" ) * 0.01f );
+    SDL_SetRenderScale( renderer.get(), 1.0f, 1.0f );
+}
+
+void draw_radial_menu()
+{
+    if( !radial_available() ) {
+        if( radial_open ) {
+            radial_close();
+        }
+        return;
+    }
+
+    const radial_metrics_t m = get_radial_metrics();
+    SDL_FRect rect;
+    SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_BLEND );
+
+    if( radial_open ) {
+        // dim the game behind the ring
+        rect = { 0.0f, 0.0f, static_cast<float>( WindowWidth ), static_cast<float>( WindowHeight ) };
+        SetRenderDrawColor( renderer, 0, 0, 0, 110 );
+        RenderFillRect( renderer, &rect );
+    }
+
+    // the ACT button itself
+    rect = { m.cx - m.btn * 0.5f, m.cy - m.btn * 0.5f, m.btn, m.btn };
+    if( ( is_radial_touch && !hud_touch ) || radial_open ) {
+        SetRenderDrawColor( renderer, 0, 0, 196, 255 );
+    } else {
+        SetRenderDrawColor( renderer, 0, 0, 0,
+                            get_option<int>( "ANDROID_SHORTCUT_OPACITY_BG" ) * 0.01f * 255.0f );
+    }
+    RenderFillRect( renderer, &rect );
+
+    const radial_slot *ring = radial_sub ? radial_sub_ring : radial_main_ring;
+    if( radial_open ) {
+        for( int i = 0; i < 8; i++ ) {
+            float sx, sy;
+            radial_slot_pos( i, m, sx, sy );
+            rect = { sx - m.slot_w * 0.5f, sy - m.slot_h * 0.5f, m.slot_w, m.slot_h };
+            if( i == radial_selected ) {
+                SetRenderDrawColor( renderer, 0, 0, 196, 255 );
+            } else {
+                SetRenderDrawColor( renderer, 0, 0, 0, 225 );
+            }
+            RenderFillRect( renderer, &rect );
+        }
+    }
+    SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_NONE );
+
+    draw_radial_text( "ACT", m.cx, m.cy, m.btn, m.btn * 0.7f );
+    if( radial_open ) {
+        for( int i = 0; i < 8; i++ ) {
+            float sx, sy;
+            radial_slot_pos( i, m, sx, sy );
+            draw_radial_text( ring[i].label, sx, sy, m.slot_w, m.slot_h );
         }
     }
 }
@@ -3120,7 +4278,7 @@ static void CheckMessages()
         }
 
         // Handle repeating inputs from touch + holds
-        if( !is_quick_shortcut_touch && !is_two_finger_touch && finger_down_time > 0 &&
+        if( !is_quick_shortcut_touch && !is_radial_touch && !is_two_finger_touch && finger_down_time > 0 &&
             ticks - finger_down_time > static_cast<uint32_t>
             ( get_option<int>( "ANDROID_INITIAL_DELAY" ) ) ) {
             if( ticks - finger_repeat_time > finger_repeat_delay ) {
@@ -3143,7 +4301,7 @@ static void CheckMessages()
         }
 
         // If we received a first tap and not another one within a certain period, this was a single tap, so trigger the input event
-        if( !is_quick_shortcut_touch && !is_two_finger_touch && last_tap_time > 0 &&
+        if( !is_quick_shortcut_touch && !is_radial_touch && !is_two_finger_touch && last_tap_time > 0 &&
             ticks - last_tap_time >= static_cast<uint32_t>
             ( get_option<int>( "ANDROID_INITIAL_DELAY" ) ) ) {
             // Single tap
@@ -3152,6 +4310,19 @@ static void CheckMessages()
                                           get_option<std::string>( "ANDROID_TAP_KEY" ) ) : '\n', input_event_t::keyboard );
             last_tap_time = 0;
             return;
+        }
+
+        // advance the HUD menu open/close animation
+        if( hud_update( ticks ) ) {
+            needupdate = true;
+        }
+
+        // press and hold on the radial menu button opens the ring
+        if( is_radial_touch && !hud_touch && !radial_open && finger_down_time > 0 &&
+            ticks - finger_down_time > static_cast<uint32_t>
+            ( get_option<int>( "ANDROID_INITIAL_DELAY" ) ) ) {
+            radial_open_ring();
+            needupdate = true;
         }
 
         // ensure hint text pops up even if player doesn't move finger to trigger a FINGERMOTION event
@@ -3385,6 +4556,12 @@ static void CheckMessages()
                     finger_curr_x = ev.tfinger.x * WindowWidth;
                     finger_curr_y = ev.tfinger.y * WindowHeight;
 
+                    if( hud_touch ) {
+                        hud_on_motion( finger_curr_x, finger_curr_y );
+                    } else if( is_radial_touch && radial_open ) {
+                        radial_update_selection( finger_curr_x, finger_curr_y );
+                    }
+
                     if( get_option<bool>( "ANDROID_VIRTUAL_JOYSTICK_FOLLOW" ) && !is_two_finger_touch ) {
                         // If we've moved too far from joystick center, offset joystick center automatically
                         float delta_x = finger_curr_x - finger_down_x;
@@ -3410,13 +4587,14 @@ static void CheckMessages()
                     finger_down_y = finger_curr_y = ev.tfinger.y * WindowHeight;
                     finger_down_time = ticks;
                     finger_repeat_time = 0;
-                    is_quick_shortcut_touch = get_quick_shortcut_under_finger() != nullptr;
-                    if( !is_quick_shortcut_touch ) {
+                    is_radial_touch = radial_touch_begins( finger_down_x, finger_down_y );
+                    is_quick_shortcut_touch = !is_radial_touch && get_quick_shortcut_under_finger() != nullptr;
+                    if( !is_quick_shortcut_touch && !is_radial_touch ) {
                         update_finger_repeat_delay();
                     }
                     needupdate = true; // ensure virtual joystick and quick shortcuts redraw as we interact
                 } else if( ev.tfinger.fingerID == 2 ) {
-                    if( !is_quick_shortcut_touch ) {
+                    if( !is_quick_shortcut_touch && !is_radial_touch ) {
                         second_finger_down_x = second_finger_curr_x = ev.tfinger.x * WindowWidth;
                         second_finger_down_y = second_finger_curr_y = ev.tfinger.y * WindowHeight;
                         is_two_finger_touch = true;
@@ -3427,7 +4605,9 @@ static void CheckMessages()
                 if( ev.tfinger.fingerID == 1 ) {
                     finger_curr_x = ev.tfinger.x * WindowWidth;
                     finger_curr_y = ev.tfinger.y * WindowHeight;
-                    if( is_quick_shortcut_touch ) {
+                    if( is_radial_touch ) {
+                        radial_on_release();
+                    } else if( is_quick_shortcut_touch ) {
                         input_event *quick_shortcut = get_quick_shortcut_under_finger();
                         if( quick_shortcut ) {
                             last_input = *quick_shortcut;
@@ -3523,6 +4703,8 @@ static void CheckMessages()
                     is_two_finger_touch = false;
                     finger_down_time = 0;
                     finger_repeat_time = 0;
+                    is_radial_touch = false;
+                    hud_touch = false;
                     needupdate = true; // ensure virtual joystick and quick shortcuts are updated properly
                     refresh_display(); // as above, but actually redraw it now as well
                 } else if( ev.tfinger.fingerID == 2 ) {
